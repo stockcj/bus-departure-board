@@ -53,7 +53,8 @@ pins the function region (`lhr1`), rewrites unknown non-`/api` paths to
 `index.html` for client-side routing, and sets a long-lived immutable
 `Cache-Control` on the content-hashed `assets/` files. Set `REDIS_URL` in the
 Vercel project env for caching and rate-limit state shared across function
-invocations.
+invocations. `STORAGE_REDIS_URL` (a Marketplace Redis connected with the
+connection name `STORAGE`) takes precedence over `REDIS_URL` when both are set.
 
 ## Notes
 

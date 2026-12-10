@@ -17,7 +17,7 @@ const UPSTREAM_TIMEOUT_MS = 8000;
 const RATE_LIMIT = 30;
 const RATE_WINDOW_S = 60;
 
-// Redis is used when REDIS_URL is configured. Without it (local dev) we fall
+// Redis is used when STORAGE_REDIS_URL or REDIS_URL is configured. Without it (local dev) we fall
 // back to an in-process cache, so no Redis instance is needed to run the app.
 //
 // Redis must never be able to hang a request: node-redis retries a failed
@@ -27,9 +27,14 @@ const RATE_WINDOW_S = 60;
 const REDIS_OP_TIMEOUT_MS = 1500;
 const REDIS_COOLDOWN_MS = 30_000;
 
-const redisClient = process.env.REDIS_URL
+// STORAGE_REDIS_URL comes from a Vercel Marketplace Redis connected with the
+// connection name "STORAGE". It takes precedence because the project still
+// carries a REDIS_URL from an old, deleted database that Vercel won't detach.
+const redisUrl = process.env.STORAGE_REDIS_URL || process.env.REDIS_URL;
+
+const redisClient = redisUrl
   ? createClient({
-      url: process.env.REDIS_URL,
+      url: redisUrl,
       disableOfflineQueue: true,
       socket: {
         connectTimeout: REDIS_OP_TIMEOUT_MS,
@@ -44,7 +49,7 @@ const redisClient = process.env.REDIS_URL
 if (redisClient) {
   redisClient.on('error', (err) => console.error('Redis Client Error', err));
 } else {
-  console.log('No REDIS_URL set - caching departures in memory');
+  console.log('No Redis URL set - caching departures in memory');
 }
 
 const memoryCache = new Map();
