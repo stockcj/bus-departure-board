@@ -19,8 +19,26 @@ const RATE_WINDOW_S = 60;
 
 // Redis is used when REDIS_URL is configured. Without it (local dev) we fall
 // back to an in-process cache, so no Redis instance is needed to run the app.
+//
+// Redis must never be able to hang a request: node-redis retries a failed
+// connection forever by default, so connect() would never reject and the
+// function would run until Vercel killed it. Instead we give up quickly, fall
+// back to memory for this request, and skip Redis for a cooldown period.
+const REDIS_OP_TIMEOUT_MS = 1500;
+const REDIS_COOLDOWN_MS = 30_000;
+
 const redisClient = process.env.REDIS_URL
-  ? createClient({ url: process.env.REDIS_URL })
+  ? createClient({
+      url: process.env.REDIS_URL,
+      disableOfflineQueue: true,
+      socket: {
+        connectTimeout: REDIS_OP_TIMEOUT_MS,
+        // Retry a dropped connection a couple of times, then give up so
+        // pending connect() calls reject instead of waiting indefinitely.
+        reconnectStrategy: (retries) =>
+          retries >= 2 ? new Error('Redis unavailable') : 100,
+      },
+    })
   : null;
 
 if (redisClient) {
@@ -31,11 +49,23 @@ if (redisClient) {
 
 const memoryCache = new Map();
 
+let redisConnectPromise = null;
+let redisDownUntil = 0;
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Redis timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Reuse a single in-flight connect so concurrent invocations in the same
 // instance don't race to open the socket.
-let redisConnectPromise = null;
 async function ensureRedisConnected() {
-  if (redisClient.isOpen) return;
+  if (redisClient.isReady) return;
   if (!redisConnectPromise) {
     redisConnectPromise = redisClient.connect().catch((err) => {
       redisConnectPromise = null;
@@ -45,20 +75,41 @@ async function ensureRedisConnected() {
   await redisConnectPromise;
 }
 
+// Runs fn against Redis, or returns null if Redis isn't usable right now (not
+// configured, recently failed, or this attempt failed/timed out). Callers use
+// the in-memory fallback on null.
+async function tryRedis(fn) {
+  if (!redisClient || Date.now() < redisDownUntil) return null;
+  try {
+    return {
+      value: await withTimeout(
+        (async () => {
+          await ensureRedisConnected();
+          return fn(redisClient);
+        })(),
+        REDIS_OP_TIMEOUT_MS
+      ),
+    };
+  } catch (err) {
+    console.error(
+      `Redis unavailable, using memory for ${REDIS_COOLDOWN_MS / 1000}s`,
+      err.message
+    );
+    redisDownUntil = Date.now() + REDIS_COOLDOWN_MS;
+    return null;
+  }
+}
+
 // Both backends store the same JSON string, so callers parse it the same way.
 async function cacheGet(key) {
-  if (!redisClient) return memoryCache.get(key) ?? null;
-  await ensureRedisConnected();
-  return redisClient.get(key);
+  const result = await tryRedis((r) => r.get(key));
+  if (result) return result.value;
+  return memoryCache.get(key) ?? null;
 }
 
 async function cacheSet(key, value) {
-  if (!redisClient) {
-    memoryCache.set(key, value);
-    return;
-  }
-  await ensureRedisConnected();
-  await redisClient.set(key, value, { EX: CACHE_TTL_S });
+  memoryCache.set(key, value);
+  await tryRedis((r) => r.set(key, value, { EX: CACHE_TTL_S }));
 }
 
 const rateBuckets = new Map(); // ip -> { count, resetAt }, memory fallback
@@ -69,21 +120,22 @@ function clientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-// Returns { allowed, retryAfter? }. Throws only on an unexpected backend error,
+// Returns { allowed, retryAfter? }. Falls back to the in-memory limiter when
+// Redis is unavailable. Throws only on an unexpected error,
 // which the caller treats as "allow" so a limiter outage can't break the board.
 async function checkRateLimit(ip) {
   const key = `ratelimit:${ip}`;
 
-  if (redisClient) {
-    await ensureRedisConnected();
-    const count = await redisClient.incr(key);
-    if (count === 1) await redisClient.expire(key, RATE_WINDOW_S);
+  const result = await tryRedis(async (r) => {
+    const count = await r.incr(key);
+    if (count === 1) await r.expire(key, RATE_WINDOW_S);
     if (count > RATE_LIMIT) {
-      const ttl = await redisClient.ttl(key);
+      const ttl = await r.ttl(key);
       return { allowed: false, retryAfter: ttl > 0 ? ttl : RATE_WINDOW_S };
     }
     return { allowed: true };
-  }
+  });
+  if (result) return result.value;
 
   const now = Date.now();
   const bucket = rateBuckets.get(ip);
